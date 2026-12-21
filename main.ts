@@ -9,9 +9,13 @@
 // momentum probes of a few hundredths of a SOL with tight exits, run just
 // often enough to cover the 20-coin round-trip guardrail at negligible
 // expected cost, never crowding out runner slots.
-// Runner exits are a plain barrier: take-profit, stop-loss, 30-minute time
-// stop. Filler exits are tighter. Signals are evaluated on every trade
-// event inside a batch, not just at batch end, because a launch can move
+// Runner exits are a plain barrier: a wide take-profit (the curve math from
+// 45 SOL reserve to graduation implies well over +100%, so a tight target
+// truncates the tail that pays for the losers), a tighter stop-loss, and a
+// 30-minute time stop. Filler exits are tighter, and filler coverage is
+// paced across the 6-hour window instead of front-loaded. Signals are
+// evaluated on every trade event inside a batch, not just at batch end,
+// because a launch can move
 // from signal to graduation within one slot. Entry counts increment on
 // fill, so a rejected/failed buy does not burn the coin's one entry.
 //
@@ -39,11 +43,11 @@ const MAX_PULLBACK_FROM_PEAK = 0.06; // vs the last 5 minutes' peak price
 const RUNNER_MIN_REAL_SOL = 45; // per-batch decisions must catch the run earlier
 const RUNNER_TARGET_SOL = 0.85; // one tranche: the 1% cap binds below this
 const RUNNER_MAX_AGE_SEC = 300; // edge is launches that rocket to 45+ SOL fast
-const FILLER_TARGET_SOL = 0.04;
-const FILLER_COIN_GOAL = 26; // stop fillers once guardrail is safely covered
+const FILLER_TARGET_SOL = 0.02; // 2x the 0.01 guardrail minimum, half the fee drag
+const FILLER_COIN_GOAL = 23; // stop fillers once guardrail is safely covered
 const MAX_CONCURRENT_FILLERS = 1;
-const HARD_TP = 0.37; // runner net return that locks the whole position
-const STOP_LOSS = -0.18;
+const HARD_TP = 0.6; // runner net return that locks the whole position
+const STOP_LOSS = -0.15;
 const TIME_STOP_SEC = 30 * 60; // runner exit if not working after this long
 const MAX_HOLD_SEC = 30 * 60; // runner exit regardless; recycle the slot
 const STALE_SEC = 300; // no trades on the coin for this long -> leave
@@ -52,8 +56,8 @@ const MAX_ENTRIES_PER_COIN = 1;
 const BUY_SLIPPAGE_BPS = 800;
 const SELL_SLIPPAGE_BPS = 3000; // exit certainty beats price protection in a dump
 // Insurance sleeve: guarantee the 20-coin round-trip guardrail.
-const GUARDRAIL_COINS = 24; // aim a little past the required 20
-const INSURANCE_AFTER_SEC = 90 * 60;
+const GUARDRAIL_COINS = 23; // aim a little past the required 20
+const INSURANCE_AFTER_SEC = 4 * 60 * 60; // late catch-up if pacing fell behind
 
 interface PricePoint {
   ts: number;
@@ -373,8 +377,14 @@ await runBot({
 
     // ---- new entries --------------------------------------------------------
     const covered = roundTripCoins() + positions.size;
-    const wantFiller = covered < FILLER_COIN_GOAL;
     const relaxedFiller = elapsed > INSURANCE_AFTER_SEC && covered < GUARDRAIL_COINS;
+    // Pace filler coverage across the 6h window (4 up front, +1 per 15 min,
+    // goal reached by ~4h45m) instead of front-loading every probe into the
+    // first regime; late insurance overrides the pace if coverage is behind.
+    // Runners count toward coverage, so a runner-rich window needs fewer
+    // fillers. Deterministic: elapsed comes from event timestamps.
+    const paceCap = Math.min(FILLER_COIN_GOAL, 4 + Math.floor(elapsed / 900));
+    const wantFiller = covered < FILLER_COIN_GOAL && (covered < paceCap || relaxedFiller);
     const openFillers = [...positions.values()].filter((x) => x.kind === 'filler').length;
     const fillerRoom =
       openFillers < (relaxedFiller ? 3 : MAX_CONCURRENT_FILLERS) &&
